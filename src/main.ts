@@ -4,10 +4,12 @@ import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { adb, aauth, asUser } from './fb';
 import { issueRental, addToRental, returnItems } from './app/lib/db';
+import { returnToSupplier } from './app/lib/supplier';
+import { remainingFor } from './app/core/calc';
 import { newOpId, errText, fmtDate } from './app/lib/util';
 import { todayStr, type RentItem } from './app/core/calc';
 import { OWNER_EMAIL } from './app/config';
-import type { Product, Rental, Supplier, Client, Site, Settings } from './app/core/types';
+import type { Product, Rental, Supplier, Client, Site, Settings, InRental } from './app/core/types';
 import { parseItems, splitOwners, qtyText } from './parse';
 import { heldGroups, freeGroups, allocReturn, makeItem, checkFree, groupText, optsOf, esc, type OGroup } from './logic';
 
@@ -193,8 +195,11 @@ async function confirm(chat: number, st: Staff) {
   sess.set(chat, { k: 'idle' });
   try {
     if (s.k === 'retOk') {
-      const res: any = await asUser(st.uid, () => returnItems(newOpId(), s.rid, s.lines, todayStr(), who));
+      const date = todayStr();
+      const res: any = await asUser(st.uid, () => returnItems(newOpId(), s.rid, s.lines, date, who));
       await send(chat, `✅ <b>Yozildi.</b> Qaytarish №${res.no} (shartnoma №${s.no}).`);
+      const own = await toOwners(st, s.rid, s.lines, date);
+      if (own) await send(chat, own);
       await notify(st, `📥 <b>${esc(st.name)}</b>: №${s.no} qaytdi\n${s.summary.join('\n')}`);
       return showRental(chat, s.rid);
     }
@@ -220,6 +225,30 @@ async function confirm(chat: number, st: Staff) {
     return send(chat, '⛔ Yozilmadi: ' + esc(errText(e)));
   }
 }
+/** Ta'minotchi narsasi mijozdan qaytsa — o'sha sana bilan egasiga ham qaytadi (ilovadagidek; faqat admin, qoidalar shuni talab qiladi). */
+async function toOwners(st: Staff, rid: string, lines: { idx: number; qty: number }[], date: string): Promise<string> {
+  const [r, products] = await Promise.all([one<Rental>('rentals', rid), all<Product>('products')]);
+  if (!r) return '';
+  const need = new Map<string, number>();
+  for (const l of lines) {
+    const it = r.items[l.idx]; const p = products.find(x => x.id === it?.productId);
+    if (p?.source === 'taminotchi') need.set(p.id, (need.get(p.id) || 0) + l.qty);
+  }
+  if (!need.size) return '';
+  if (st.role !== 'admin') return '🤝 Ta’minotchi narsasi omborga qaytdi. Egasiga qaytarishni admin ilovada belgilaydi.';
+  const ins = (await adb.collection('inRentals').where('status', '==', 'open').get()).docs
+    .map(d => ({ id: d.id, ...(d.data() as any) }) as InRental).sort((a, b) => a.date.localeCompare(b.date) || a.no - b.no);
+  const done: string[] = []; const fail: string[] = [];
+  for (const ir of ins) {
+    const act = (ir.returns || []).filter(x => !x.voided);
+    const ls = ir.items.map((it, i) => { const n = need.get(it.productId) || 0; const q = Math.min(n, remainingFor(it, i, act)); if (q > 0) need.set(it.productId, n - q); return { idx: i, qty: q }; }).filter(x => x.qty > 0);
+    if (!ls.length) continue;
+    try { await asUser(st.uid, () => returnToSupplier(newOpId(), ir.id, ls, date, { id: st.uid, name: st.name })); done.push(ir.supplierName); }
+    catch (e) { fail.push(`${ir.supplierName}: ${errText(e)}`); }
+  }
+  return (done.length ? `🤝 Egasiga ham qaytarildi: ${esc([...new Set(done)].join(', '))}` : '') + (fail.length ? `\n⛔ Egasiga qaytmadi: ${esc(fail.join('; '))} — ilovada qaytaring.` : '');
+}
+
 /** Boshqa adminlarga xabar (Telegram ulagan bo'lsa). */
 async function notify(actor: Staff, text: string) {
   const links = (await adb.collection('tgLinks').get()).docs.map(d => ({ chat: Number(d.id), uid: String(d.data().uid) }));

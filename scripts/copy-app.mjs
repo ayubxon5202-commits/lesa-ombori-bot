@@ -5,7 +5,7 @@ import { cpSync, mkdirSync, writeFileSync, existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 const root = resolve(process.argv[2] || '..');
 const out = resolve('src/app');
-const files = ['core/calc.ts', 'core/types.ts', 'lib/db.ts', 'lib/util.ts', 'lib/deposit.ts', 'config.ts'];
+const files = ['core/calc.ts', 'core/types.ts', 'lib/db.ts', 'lib/supplier.ts', 'lib/util.ts', 'lib/deposit.ts', 'config.ts'];
 for (const f of files) {
   const from = join(root, 'src', f);
   if (!existsSync(from)) { console.error('Topilmadi: ' + from); process.exit(1); }
