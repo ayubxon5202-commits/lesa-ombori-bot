@@ -1,7 +1,10 @@
 // PDF yaratish — sof funksiyalar (ilova va Telegram bot ikkalasi ishlatadi; Capacitor'siz).
 import { payLabel } from '../core/types';
 import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
+import * as AT from 'jspdf-autotable';
+// Brauzerda (Vite) default — funksiya; Node'da (bot, tsx) CommonJS bo'lgani uchun ichma-ich keladi
+const autoTable: typeof import('jspdf-autotable').default =
+  [(AT as any).default, (AT as any).default?.default, (AT as any).autoTable, (AT as any).default?.autoTable].find(f => typeof f === 'function');
 import type { Rental, ReturnDoc, Settings, Client, Site, Payment, Deposit, InRental, Supplier, SupplierPayment } from '../core/types';
 import { DEPOSIT_LABEL } from '../core/types';
 import { remainingFor, rentalTotal, itemLabel, itemBreakdown } from '../core/calc';
