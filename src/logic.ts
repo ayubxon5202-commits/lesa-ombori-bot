@@ -119,7 +119,7 @@ export function lastPrices(supId: string, ins: InRental[], products: Product[]):
   for (const ir of sorted) for (const it of ir.items) {
     const p = products.find(x => x.id === it.productId);
     // v1.0.24: olingan narsa o'z omboriga qo'shiladi; eski ta'minotchi mahsuloti faqat o'z egasiniki
-    if (!p || p.archived || (p.source === 'taminotchi' && p.supplierId !== supId) || it.method === 'maxsus') continue;
+    if (!p || p.archived || (p.source === 'taminotchi' && p.supplierId !== supId) || it.method === 'maxsus' || !(it.price > 0)) continue; // 0 narx (xato yozilgan) ko'chirilmaydi
     m.set(it.productId, it);
   }
   return m;
@@ -132,4 +132,64 @@ export function priceText(it: Pick<RentItem, 'price' | 'basis' | 'method' | 'set
 /** borrowIn uchun qator (narx oldingi shartnomadan). */
 export function borrowLine(prev: RentItem, p: Product, qty: number) {
   return { productId: p.id, name: p.name, setSize: p.setSize || 1, qty, basis: prev.basis, method: prev.method, price: prev.price, ...(prev.method === 'muddat' && prev.termDays ? { termDays: prev.termDays } : {}) };
+}
+
+// ================= v1.0.26: Mini ilova — shartnoma va ta'minotchidan olish oynalari =================
+
+const isKashak = (name: string) => /kashak/i.test(name);
+/** Ombordagi hamma narsa (arxivdagidan tashqari), qism o'z asosiy mahsuloti ostida. */
+export function stockList(products: Product[], sups: Supplier[], only?: (p: Product) => boolean) {
+  const list = [...products].filter(p => !p.archived && (!only || only(p))).sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  const tree = list.filter(x => !x.parentId || !list.some(y => y.id === x.parentId))
+    .flatMap(x => [x, ...list.filter(z => z.parentId === x.id)]);
+  return tree.map(p => {
+    const ow = ownerOf(p);
+    return { id: p.id, name: p.name, ss: p.setSize || 1, free: freeStock(p.total, p.rented), sub: !!p.parentId && list.some(y => y.id === p.parentId), tag: ow === 'own' ? '' : ownerName(ow, sups) };
+  });
+}
+
+/** Mijozning oxirgi shartnomalaridagi narx (mahsulot bo'yicha, eng oxirgisi). Donalik qator va 0 narx olinmaydi. */
+export function clientPrev(clientId: string, rentals: Rental[]): Map<string, RentItem> {
+  const m = new Map<string, RentItem>();
+  const rs = rentals.filter(r => r.clientId === clientId && !r.voided).sort((a, b) => a.date.localeCompare(b.date) || a.no - b.no);
+  for (const r of rs) for (const it of r.items) if (!/\(donalik\)$/.test(it.name) && it.method !== 'maxsus' && it.price > 0) m.set(it.productId, it);
+  return m;
+}
+
+/** Oynada ko'rsatiladigan narx yozuvi. none — narx yo'q (kashak emas va 0). */
+export function priceLabel(p: Product, prev?: RentItem): { text: string; none: boolean } {
+  const it = makeItem(p, 1, prev);
+  if (isKashak(p.name)) return { text: 'kashak — pulsiz', none: false };
+  if (!(it.price > 0)) return { text: '⚠ narx yo‘q — admin yozadi', none: true };
+  return { text: `narx: ${priceText({ ...it, setSize: p.setSize || 1 })}${prev ? ' (oxirgi shartnomadan)' : ''}`, none: false };
+}
+
+/** Oynadan kelgan sonlar → shartnoma qatorlari. Xato bo'lsa — matn. */
+export function giveItems(qty: Record<string, unknown>, products: Product[], prev: Map<string, RentItem>):
+  { items: RentItem[]; summary: string[]; noPrice: string[] } | { error: string } {
+  const items: RentItem[] = []; const summary: string[] = []; const noPrice: string[] = [];
+  for (const [pid, v] of Object.entries(qty || {})) {
+    const q = Number(v);
+    if (!Number.isInteger(q) || q < 0 || q > 1e6) return { error: 'Miqdor noto‘g‘ri' };
+    if (!q) continue;
+    const p = products.find(x => x.id === pid);
+    if (!p || p.archived) return { error: 'Mahsulot topilmadi yoki arxivda' };
+    const free = freeStock(p.total, p.rented);
+    if (q > free) return { error: `${p.name}: omborda ${qtyText(free, p.setSize || 1)}, ${qtyText(q, p.setSize || 1)} yozildi` };
+    const it = makeItem(p, q, prev.get(pid));
+    items.push(it);
+    summary.push(`   ${esc(p.name)} — ${qtyText(q, p.setSize || 1)}`);
+    if (!(it.price > 0) && !isKashak(p.name)) noPrice.push(p.name);
+  }
+  if (!items.length) return { error: 'Hech narsa yozilmadi' };
+  return { items, summary, noPrice };
+}
+
+/** Ta'minotchidan olish oynasi: mahsulot uchun narx shartlari (oldingi olishdan, bo'lmasa standart). */
+export function borrowTerms(p: Product, prev?: RentItem) {
+  const ss = p.setSize || 1;
+  const basis = prev ? prev.basis : (ss > 1 ? p.basis : 'dona');
+  const method = prev && prev.method !== 'maxsus' ? prev.method : 'kunlik';
+  const unit = `${ss > 1 && basis === 'komplekt' ? '1 komplekt' : '1 dona'} ${PER[method] || ''}`.trim();
+  return { basis, method, unit, price: prev && prev.price > 0 ? prev.price : null, ...(method === 'muddat' && prev?.termDays ? { termDays: prev.termDays } : {}) };
 }

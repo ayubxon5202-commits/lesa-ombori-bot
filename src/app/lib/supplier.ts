@@ -263,3 +263,34 @@ export async function returnToSupplierFifo(opId: string, supplierId: string, lin
     audit(tx, opId, who, 'taminotchi.qaytarildi', `${rs[0].r.supplierName}ga: ${parts.join(', ')} (${date})`, { supplierId });
   });
 }
+
+/**
+ * v1.0.24: Olishdagi narxni tuzatish (faqat admin). fromDate bo'lmasa — butun davr uchun;
+ * bo'lsa — shu sanadan yangi narx (mijoz shartnomasidagidek, narx davrlari bilan). Miqdor o'zgarmaydi.
+ */
+export async function changeInRentalPrices(opId: string, id: string, prices: Record<number, number>, who: Who, fromDate?: string) {
+  if (fromDate && fromDate > todayStr()) throw new Error('Kelajak sanani qo‘yib bo‘lmaydi');
+  await runTransaction(db, async tx => {
+    await guard(tx, opId);
+    const ref = doc(db, 'inRentals', id); const s = await tx.get(ref);
+    if (!s.exists()) throw new Error('Olish topilmadi');
+    const r = s.data() as InRental;
+    const items = [...r.items]; const ch: string[] = [];
+    for (const [k, np] of Object.entries(prices)) {
+      const i = Number(k); const it = r.items[i];
+      if (!it) continue;
+      if (!(np >= 0) || !Number.isFinite(np)) throw new Error(`${it.name}: narx noto‘g‘ri`);
+      const start = it.from || r.date;
+      if (!fromDate || fromDate <= start) {
+        if (np === it.price && !(it.prices || []).length) continue;
+        items[i] = { ...it, price: np, prices: [] as any }; ch.push(`${it.name} ${it.price} → ${np} (butun davr)`); continue;
+      }
+      const list = (it.prices || []).filter(x => x.from < fromDate);
+      items[i] = { ...it, prices: [...list, { from: fromDate, price: np }] };
+      ch.push(`${it.name} → ${np} (${fromDate} dan)`);
+    }
+    if (!ch.length) throw new Error('Narx o‘zgarmadi');
+    tx.update(ref, { items: JSON.parse(JSON.stringify(items)), updatedAt: nowIso(), lastOp: opId });
+    audit(tx, opId, who, 'taminotchi.narx', `Olish №${r.no} (${r.supplierName}): narx — ${ch.join(', ')}`, { inRentalId: id });
+  });
+}

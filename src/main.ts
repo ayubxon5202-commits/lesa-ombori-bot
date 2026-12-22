@@ -3,15 +3,18 @@ process.env.TZ = process.env.TZ || 'Asia/Tashkent'; // sana O'zbekiston vaqti bi
 import http from 'node:http';
 import { createHash } from 'node:crypto';
 import { adb, aauth, asUser } from './fb';
-import { issueRental, addToRental, returnItems } from './app/lib/db';
+import { issueRental, addToRental, returnItems, saveClient, saveSite } from './app/lib/db';
 import { borrowIn, returnToSupplierFifo } from './app/lib/supplier';
 import { remainingFor } from './app/core/calc';
 import { newOpId, errText, fmtDate } from './app/lib/util';
 import { todayStr, type RentItem } from './app/core/calc';
 import { OWNER_EMAIL } from './app/config';
+import { verifyInitData, RET_PAGE } from './webapp';
+import { APP_PAGE } from './webapp2';
+import { issueActPdf, safePdfName } from './pdfbot';
 import type { Product, Rental, Supplier, Client, Site, Settings, InRental } from './app/core/types';
 import { parseItems, splitOwners, qtyText } from './parse';
-import { heldGroups, freeGroups, allocReturn, makeItem, checkFree, groupText, optsOf, esc, supplierHeld, lastPrices, priceText, borrowLine, type OGroup } from './logic';
+import { heldGroups, freeGroups, allocReturn, makeItem, checkFree, groupText, optsOf, esc, supplierHeld, lastPrices, priceText, borrowLine, stockList, clientPrev, priceLabel, giveItems, borrowTerms, type OGroup } from './logic';
 
 const TOKEN = process.env.TG_TOKEN || '';
 if (!TOKEN) throw new Error('TG_TOKEN o‘rnatilmagan');
@@ -27,7 +30,7 @@ async function tg(method: string, body: any): Promise<any> {
   return j.result;
 }
 const MENU = { keyboard: [[{ text: '📋 Shartnomalar' }, { text: '📤 Yangi shartnoma' }], [{ text: '🤝 Ta’minotchilar' }]], resize_keyboard: true, is_persistent: true };
-type Btn = { text: string; callback_data: string };
+type Btn = { text: string; callback_data: string } | { text: string; web_app: { url: string } };
 const send = (chat: number, text: string, kb?: Btn[][]) =>
   tg('sendMessage', { chat_id: chat, text, parse_mode: 'HTML', disable_web_page_preview: true, reply_markup: kb ? { inline_keyboard: kb } : MENU });
 const okNo = (): Btn[][] => [[{ text: '✅ Tasdiq', callback_data: 'OK' }, { text: '❌ Bekor', callback_data: 'NO' }]];
@@ -98,8 +101,13 @@ async function showRental(chat: number, rid: string) {
   const { r, products, sups, title } = await loadRental(rid);
   const gs = heldGroups(r, products, sups);
   const body = gs.length ? gs.map(g => groupText(g)).join('\n') : '<i>Mijozda narsa qolmagan.</i>';
-  const kb: Btn[][] = [[{ text: '📥 Qaytdi', callback_data: 'Q:' + rid }, { text: '➕ Qo‘shimcha', callback_data: 'A:' + rid }]];
-  if (gs.length) kb.push([{ text: '✅ Hammasi qaytdi', callback_data: 'H:' + rid }]);
+  // v1.0.24: «📥 Qaytdi» — Telegram ichida ilovadagidek oyna (Mini ilova); yozib qaytarish ham qoladi
+  const wa = PUBLIC && gs.length ? [{ text: '📥 Qaytdi', web_app: { url: `${PUBLIC}/app/ret?rid=${encodeURIComponent(rid)}` } }] : [{ text: '📥 Qaytdi', callback_data: 'Q:' + rid }];
+  const add: Btn = PUBLIC ? { text: '➕ Qo‘shimcha', web_app: { url: `${PUBLIC}/app/give?rid=${encodeURIComponent(rid)}` } } : { text: '➕ Qo‘shimcha', callback_data: 'A:' + rid };
+  const kb: Btn[][] = [[...wa, add]];
+  if (gs.length) kb.push([{ text: '✅ Hammasi qaytdi', callback_data: 'H:' + rid }, ...(PUBLIC ? [{ text: '✍️ Yozib qaytarish', callback_data: 'Q:' + rid }] : [])]);
+  // v1.0.25: hisob PDF (pul bor) — admin va omborchi (egasining qarori)
+  kb.push([{ text: '📄 Hisob PDF (mijozga yuborish)', callback_data: 'P:' + rid }]);
   sess.set(chat, { k: 'idle' });
   return send(chat, `<b>${esc(title)}</b>\n📅 Berilgan: ${fmtDate(r.date)}\n\n${body}`, kb);
 }
@@ -212,7 +220,8 @@ async function showSupplier(chat: number, st: Staff, supId: string) {
     ? held.map(h => `   ${esc(h.name)} — <b>${qtyText(h.left, h.setSize)}</b>${h.back ? ` <i>(olingan ${qtyText(h.taken, h.setSize)}, qaytgan ${qtyText(h.back, h.setSize)})</i>` : ''}`).join('\n')
     : '<i>Hozir undan olingan narsa yo‘q (hammasi qaytarilgan).</i>';
   const dates = open.length ? `\n📅 Ochiq shartnomalar: ${open.map(x => `№${x.no} (${fmtDate(x.date)})`).join(', ')}` : '';
-  const kb: Btn[][] = st.role === 'admin' ? [[{ text: '📥 Olindi', callback_data: 'B:' + supId }, ...(held.length ? [{ text: '📤 Qaytarildi', callback_data: 'U:' + supId }] : [])]] : [];
+  const olindi: Btn = PUBLIC ? { text: '📥 Olindi', web_app: { url: `${PUBLIC}/app/borrow?sup=${encodeURIComponent(supId)}` } } : { text: '📥 Olindi', callback_data: 'B:' + supId };
+  const kb: Btn[][] = st.role === 'admin' ? [[olindi, ...(held.length ? [{ text: '📤 Qaytarildi', callback_data: 'U:' + supId }] : [])]] : [];
   sess.set(chat, { k: 'idle' });
   return send(chat, `🤝 <b>${esc(sup.name)}</b>\nUndan olingan, egasiga hali qaytmagan:\n${body}${dates}`, kb.length ? kb : undefined);
 }
@@ -381,7 +390,11 @@ async function onMessage(m: any) {
   if (text === '/start' || text === '/menu') { sess.set(chat, { k: 'idle' }); return send(chat, `Assalomu alaykum, ${esc(st.name)}!`); }
   if (text === '📋 Shartnomalar' || text === '/shartnomalar') return showList(chat);
   if (text === '🤝 Ta’minotchilar' || text === "🤝 Ta'minotchilar" || text === '/taminotchi') return showSuppliers(chat);
-  if (text === '📤 Yangi shartnoma' || text === '/yangi') { sess.set(chat, { k: 'client' }); return send(chat, 'Mijoz ismini yozing:'); }
+  if (text === '📤 Yangi shartnoma' || text === '/yangi') {
+    // v1.0.26: Telegram ichida shartnoma oynasi; yozib berish ham qoladi
+    if (PUBLIC) { sess.set(chat, { k: 'client' }); return send(chat, '📤 <b>Yangi shartnoma</b>\nOynani oching — mijoz, obyekt, narsalar va sanani tanlaysiz.\n<i>Yoki mijoz ismini shu yerga yozing (eski usul).</i>', [[{ text: '📤 Shartnoma oynasi', web_app: { url: `${PUBLIC}/app/give` } }]]); }
+    sess.set(chat, { k: 'client' }); return send(chat, 'Mijoz ismini yozing:');
+  }
   const s = S(chat);
   if (s.k === 'ret') return retAnswer(chat, text);
   if (s.k === 'give') return giveAnswer(chat, text);
@@ -401,6 +414,7 @@ async function onCallback(q: any) {
   if (k === 'L') return showList(chat, Number(v) || 0);
   if (k === 'R') return showRental(chat, v);
   if (k === 'Q') return startReturn(chat, v, false);
+  if (k === 'P') return sendRentalPdf(chat, st, v);
   if (k === 'H') return startReturn(chat, v, true);
   if (k === 'A') { const { r, title } = await loadRental(v); return startGive(chat, { rid: v, no: r.no, clientId: r.clientId, siteId: r.siteId, title }); }
   if (k === 'C') return chooseClient(chat, v);
@@ -415,7 +429,220 @@ async function onCallback(q: any) {
   if (k === 'NO') { sess.set(chat, { k: 'idle' }); return send(chat, '❌ Bekor qilindi.'); }
 }
 
+// ---------------- v1.0.25: hisob PDF (dalolatnoma) — ilovadagi bilan bir xil ----------------
+async function sendRentalPdf(chat: number, st: Staff, rid: string) {
+  await tg('sendChatAction', { chat_id: chat, action: 'upload_document' }).catch(() => undefined);
+  const { buf, name, caption } = await issueActPdf(rid);
+  const form = new FormData();
+  form.append('chat_id', String(chat));
+  form.append('caption', caption);
+  form.append('document', new Blob([buf], { type: 'application/pdf' }), safePdfName(name));
+  const r = await fetch(`https://api.telegram.org/bot${TOKEN}/sendDocument`, { method: 'POST', body: form });
+  const j: any = await r.json().catch(() => ({}));
+  if (!j.ok) throw new Error('PDF yuborilmadi: ' + (j.description || r.status));
+  return send(chat, '📄 Hisob tayyor. Mijozga yuborish: faylni bosib turing → «Переслать / Ulashish».');
+}
+
+// ---------------- v1.0.24: Mini ilova (qaytarish oynasi) ----------------
+function readJson(req: http.IncomingMessage): Promise<any> {
+  return new Promise((ok, no) => { let b = ''; req.on('data', c => { b += c; if (b.length > 2e4) { req.destroy(); no(new Error('katta')); } }); req.on('end', () => { try { ok(JSON.parse(b || '{}')); } catch { no(new Error('json')); } }); });
+}
+/** Shartnomadagi mijozda turgan narsalar — mahsulot bo'yicha birlashtirilgan (egasi so'ralmaydi) */
+function retItems(r: Rental, products: Product[], sups: Supplier[]) {
+  const gs = heldGroups(r, products, sups);
+  const m = new Map<string, { pid: string; name: string; ss: number; left: number }>();
+  for (const g of gs) for (const p of g.products) {
+    const x = m.get(p.productId) || { pid: p.productId, name: p.name, ss: p.setSize, left: 0 }; x.left += p.total; m.set(p.productId, x);
+  }
+  return { gs, items: [...m.values()].map((x, i) => ({ ...x, i })) };
+}
+async function webAppApi(path: string, body: any): Promise<any> {
+  const uid = verifyInitData(String(body.initData || ''), TOKEN);
+  if (!uid) throw Object.assign(new Error('Telegram tasdig‘i yaroqsiz — oynani botdan qayta oching'), { code: 401 });
+  const st = await linkOf(uid);
+  if (!st) throw Object.assign(new Error('Siz botga ulanmagansiz yoki ruxsat yo‘q'), { code: 403 });
+  if (path === '/api/give-info') return giveInfo(st, body);
+  if (path === '/api/give-save') return giveSave(uid, st, body);
+  if (path === '/api/borrow-info') return borrowInfo(st, body);
+  if (path === '/api/borrow-save') return borrowSave(uid, st, body);
+  const rid = String(body.rid || ''); if (!/^[A-Za-z0-9_-]{1,64}$/.test(rid)) throw new Error('Shartnoma noto‘g‘ri');
+  const { r, products, sups, title } = await loadRental(rid);
+  if (r.voided) throw new Error('Shartnoma bekor qilingan');
+  const { gs, items } = retItems(r, products, sups);
+  if (path === '/api/ret-info') return { no: r.no, title: title.replace(/^№\d+ · /, ''), today: todayStr(), min: r.date, items };
+  // saqlash
+  const date = String(body.date || todayStr());
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || date > todayStr() || date < r.date) throw new Error('Sana noto‘g‘ri');
+  const want = new Map<string, number>();
+  for (const [pid, v] of Object.entries(body.qty || {})) {
+    const q = Number(v); const it = items.find(x => x.pid === pid);
+    if (!it || !Number.isInteger(q) || q < 0) throw new Error('Miqdor noto‘g‘ri');
+    if (q > it.left) throw new Error(`${it.name}: mijozda ${qtyText(it.left, it.ss)}, ${qtyText(q, it.ss)} yozildi`);
+    if (q > 0) want.set(pid, q);
+  }
+  if (!want.size) throw new Error('Hech narsa yozilmadi');
+  const lines: { idx: number; qty: number }[] = []; const rest = new Map(want);
+  for (const g of gs) {
+    const sub = new Map<string, number>();
+    for (const p of g.products) { const n = Math.min(rest.get(p.productId) || 0, p.total); if (n > 0) { sub.set(p.productId, n); rest.set(p.productId, (rest.get(p.productId) || 0) - n); } }
+    if (!sub.size) continue;
+    const a = allocReturn(g, sub); if (a.error) throw new Error(a.error);
+    lines.push(...a.lines);
+  }
+  const summary = [...want.entries()].map(([pid, q]) => { const it = items.find(x => x.pid === pid)!; return `   ${esc(it.name)} — ${qtyText(q, it.ss)}`; });
+  const who = { id: st.uid, name: st.name };
+  const res: any = await asUser(st.uid, () => returnItems(newOpId(), rid, lines, date, who));
+  const t = title.replace(/^№\d+ · /, '');
+  await send(uid, `✅ <b>Yozildi.</b> Qaytarish №${res.no} (shartnoma №${r.no}${date !== todayStr() ? ', ' + fmtDate(date) : ''})\n${summary.join('\n')}`);
+  await botLog(st, 'qaytdi', r.no, rid, t, summary);
+  await notify(st, `📥 <b>${esc(st.name)}</b>: №${r.no} qaytdi\n${summary.join('\n')}`);
+  await showRental(uid, rid);
+  return { ok: true };
+}
+
+// ---------------- v1.0.26: shartnoma va ta'minotchidan olish oynalari ----------------
+const ID = /^[A-Za-z0-9_-]{1,64}$/;
+const isDate = (d: string) => /^\d{4}-\d{2}-\d{2}$/.test(d);
+const str = (v: unknown, max: number) => String(v ?? '').trim().slice(0, max);
+
+async function giveInfo(st: Staff, body: any) {
+  const rid = String(body.rid || ''); const cid = String(body.clientId || '');
+  if (rid && !ID.test(rid)) throw new Error('Shartnoma noto‘g‘ri');
+  const [products, sups, clients, sites, rentals] = await Promise.all([all<Product>('products'), all<Supplier>('suppliers'), rid ? Promise.resolve([] as Client[]) : all<Client>('clients'), rid ? Promise.resolve([] as Site[]) : all<Site>('sites'), all<Rental>('rentals')]);
+  let rental: any = null; let clientId = ID.test(cid) ? cid : '';
+  let prev = new Map<string, RentItem>();
+  if (rid) {
+    const { r, title } = await loadRental(rid);
+    if (r.voided || r.status !== 'open') throw new Error('Shartnoma yopilgan yoki bekor qilingan');
+    rental = { no: r.no, title: title.replace(/^№\d+ · /, ''), min: r.date }; clientId = r.clientId;
+    prev = clientPrev(r.clientId, rentals);
+    for (const it of r.items) if (!/\(donalik\)$/.test(it.name) && it.price > 0) prev.set(it.productId, it);
+  } else if (clientId) prev = clientPrev(clientId, rentals);
+  const list = stockList(products, sups).map(x => {
+    const p = products.find(y => y.id === x.id)!;
+    return { ...x, price: clientId ? priceLabel(p, prev.get(x.id)) : null };
+  });
+  return {
+    role: st.role, today: todayStr(), rental, products: list,
+    clients: clients.filter(c => c.name).sort((a, b) => a.name.localeCompare(b.name)).map(c => ({ id: c.id, name: c.name })),
+    sites: sites.map(x => ({ id: x.id, clientId: x.clientId, name: x.name })),
+  };
+}
+
+async function giveSave(uid: number, st: Staff, body: any) {
+  const rid = String(body.rid || ''); if (rid && !ID.test(rid)) throw new Error('Shartnoma noto‘g‘ri');
+  const date = String(body.date || todayStr());
+  if (!isDate(date) || date > todayStr()) throw new Error('Sana noto‘g‘ri');
+  const who = { id: st.uid, name: st.name };
+  const [products, rentals] = await Promise.all([all<Product>('products'), all<Rental>('rentals')]);
+  if (rid) {
+    const { r, title } = await loadRental(rid);
+    if (r.voided || r.status !== 'open') throw new Error('Shartnoma yopilgan yoki bekor qilingan');
+    if (date < r.date) throw new Error('Sana shartnoma sanasidan oldin bo‘lishi mumkin emas');
+    const prev = clientPrev(r.clientId, rentals); for (const it of r.items) if (!/\(donalik\)$/.test(it.name) && it.price > 0) prev.set(it.productId, it);
+    const g = giveItems(body.qty, products, prev); if ('error' in g) throw new Error(g.error);
+    await asUser(st.uid, () => addToRental(newOpId(), rid, g.items, date, who));
+    const t = title.replace(/^№\d+ · /, '');
+    await send(uid, `✅ <b>Yozildi.</b> №${r.no} ga qo‘shimcha${date !== todayStr() ? ' (' + fmtDate(date) + ')' : ''}\n${g.summary.join('\n')}${noPriceText(g.noPrice)}`);
+    await botLog(st, 'qoshimcha', r.no, rid, t, g.summary);
+    await notify(st, `➕ <b>${esc(st.name)}</b>: №${r.no} ga qo‘shimcha\n${g.summary.join('\n')}${noPriceText(g.noPrice)}`);
+    await showRental(uid, rid);
+    return { ok: true };
+  }
+  // yangi shartnoma
+  const wk = Array.isArray(body.weekOff) ? [...new Set(body.weekOff.map(Number))] : [];
+  if (wk.some(x => !Number.isInteger(x) || x < 0 || x > 6) || wk.length > 6) throw new Error('Dam kuni noto‘g‘ri');
+  let clientId = String(body.clientId || ''); let client: Client | null = null;
+  const nc = body.newClient ? { name: str(body.newClient.name, 80), phone: str(body.newClient.phone, 30) } : null;
+  if (nc) { if (!nc.name) throw new Error('Mijoz ismini yozing'); }
+  else { if (!ID.test(clientId)) throw new Error('Mijozni tanlang'); client = await one<Client>('clients', clientId); if (!client) throw new Error('Mijoz topilmadi'); }
+  let siteId = String(body.siteId || ''); let siteName = '';
+  const ns = body.newSite ? str(body.newSite.name, 80) : '';
+  if (body.newSite) { if (!ns) throw new Error('Obyekt nomini yozing'); siteName = ns; }
+  else {
+    if (nc || !ID.test(siteId)) throw new Error('Obyektni tanlang');
+    const site = await one<Site>('sites', siteId); if (!site || site.clientId !== clientId) throw new Error('Obyekt topilmadi'); siteName = site.name;
+  }
+  // omborni yangi mijoz/obyekt ochishdan OLDIN tekshiramiz (xato bo'lsa bo'sh mijoz qolmasin)
+  const g = giveItems(body.qty, products, client ? clientPrev(clientId, rentals) : new Map()); if ('error' in g) throw new Error(g.error);
+  const settings = (await one<Settings>('meta', 'settings')) as Settings | null;
+  const r = await asUser(st.uid, async () => {
+    if (nc) clientId = await saveClient(newOpId(), null, { name: nc.name, phone: nc.phone, address: '', note: '' }, who);
+    if (ns) siteId = await saveSite(newOpId(), null, { clientId, name: ns, address: '', note: '' }, who);
+    return issueRental(newOpId(), {
+      clientId, siteId, date, items: g.items, terms: settings?.terms || '', note: 'Telegram bot oynasi orqali',
+      includeReturnDay: settings?.includeReturnDay ?? true, receiverName: nc?.name || client?.name || '', receiverPhone: nc?.phone || client?.phone || '',
+      ...(wk.length ? { weekOff: wk.sort() } : {}),
+    }, who);
+  });
+  const title = `${nc?.name || client?.name || ''} · ${siteName}`;
+  await send(uid, `✅ <b>Shartnoma №${r.no} yozildi.</b> ${esc(title)}${date !== todayStr() ? ' (' + fmtDate(date) + ')' : ''}\n${g.summary.join('\n')}${noPriceText(g.noPrice)}`);
+  await botLog(st, 'yangi', r.no, r.id, title, g.summary);
+  await notify(st, `📤 <b>${esc(st.name)}</b>: yangi shartnoma №${r.no} — ${esc(title)}\n${g.summary.join('\n')}${noPriceText(g.noPrice)}`);
+  await showRental(uid, r.id);
+  return { ok: true };
+}
+const noPriceText = (names: string[]) => names.length ? `\n⚠ <b>Narx yo‘q:</b> ${esc(names.join(', '))} — admin ilovada «✏ Narxni tuzatish» bilan yozadi.` : '';
+
+async function borrowInfo(st: Staff, body: any) {
+  if (st.role !== 'admin') throw Object.assign(new Error('Ta’minotchidan olishni faqat admin yozadi'), { code: 403 });
+  const sup = String(body.sup || '');
+  const [sups, products, ins] = await Promise.all([all<Supplier>('suppliers'), all<Product>('products'), all<InRental>('inRentals')]);
+  const ok = ID.test(sup) && sups.some(x => x.id === sup);
+  const lp = ok ? lastPrices(sup, ins, products) : new Map<string, RentItem>();
+  const list = ok ? stockList(products, sups, p => p.source !== 'taminotchi' || p.supplierId === sup).map(x => {
+    const t = borrowTerms(products.find(y => y.id === x.id)!, lp.get(x.id));
+    return { id: x.id, name: x.name, ss: x.ss, sub: x.sub, unit: t.unit, price: t.price };
+  }) : [];
+  return { today: todayStr(), suppliers: sups.sort((a, b) => a.name.localeCompare(b.name)).map(x => ({ id: x.id, name: x.name })), products: list };
+}
+
+async function borrowSave(uid: number, st: Staff, body: any) {
+  if (st.role !== 'admin') throw Object.assign(new Error('Ta’minotchidan olishni faqat admin yozadi'), { code: 403 });
+  const supId = String(body.sup || ''); if (!ID.test(supId)) throw new Error('Ta’minotchini tanlang');
+  const date = String(body.date || todayStr()); if (!isDate(date) || date > todayStr()) throw new Error('Sana noto‘g‘ri');
+  const [sup, products, ins] = await Promise.all([one<Supplier>('suppliers', supId), all<Product>('products'), all<InRental>('inRentals')]);
+  if (!sup) throw new Error('Ta’minotchi topilmadi');
+  const lp = lastPrices(supId, ins, products);
+  const raw: any[] = Array.isArray(body.lines) ? body.lines.slice(0, 60) : [];
+  const lines: any[] = []; const plain: string[] = []; const seen = new Set<string>();
+  for (const l of raw) {
+    const p = products.find(x => x.id === String(l?.pid || ''));
+    if (!p || p.archived || (p.source === 'taminotchi' && p.supplierId !== supId)) throw new Error('Mahsulot topilmadi');
+    if (seen.has(p.id)) throw new Error('Bir narsa ikki marta yozilgan'); seen.add(p.id);
+    const qty = Number(l.qty); const price = Number(l.price);
+    if (!Number.isInteger(qty) || qty <= 0 || qty > 1e6) throw new Error(`${p.name}: soni noto‘g‘ri`);
+    if (l.price === '' || l.price === null || !Number.isFinite(price) || price < 0 || price > 1e9) throw new Error(`${p.name}: egasining narxini yozing (pulsiz bo‘lsa 0)`);
+    const t = borrowTerms(p, lp.get(p.id));
+    lines.push({ productId: p.id, name: p.name, setSize: p.setSize || 1, qty, basis: t.basis, method: t.method, price, ...(t.termDays ? { termDays: t.termDays } : {}) });
+    plain.push(`   ${esc(p.name)} — ${qtyText(qty, p.setSize || 1)}`);
+  }
+  if (!lines.length) throw new Error('Hech narsa yozilmadi');
+  const settings = (await one<Settings>('meta', 'settings')) as Settings | null;
+  const who = { id: st.uid, name: st.name };
+  const r = await asUser(st.uid, () => borrowIn(newOpId(), { supplierId: supId, supplierName: sup.name, date, lines, note: 'Telegram bot oynasi orqali', includeReturnDay: settings?.includeReturnDay ?? true }, who));
+  await send(uid, `✅ <b>Yozildi.</b> ${esc(sup.name)}dan olindi — №${r.no}${date !== todayStr() ? ' (' + fmtDate(date) + ')' : ''}\n${plain.join('\n')}`);
+  await botLog(st, 'olindi', r.no, '', sup.name, plain);
+  await notify(st, `🤝 <b>${esc(st.name)}</b>: ${esc(sup.name)}dan olindi №${r.no}\n${plain.join('\n')}`);
+  return { ok: true };
+}
+
 const server = http.createServer((req, res) => {
+  const url = (req.url || '').split('?')[0];
+  if (req.method === 'GET' && url === '/app/ret') {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' }).end(RET_PAGE);
+    return;
+  }
+  if (req.method === 'GET' && (url === '/app/give' || url === '/app/borrow')) {
+    res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer' }).end(APP_PAGE);
+    return;
+  }
+  if (req.method === 'POST' && ['/api/ret-info', '/api/ret-save', '/api/give-info', '/api/give-save', '/api/borrow-info', '/api/borrow-save'].includes(url)) {
+    readJson(req).then(b => webAppApi(url, b)).then(
+      j => res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(j)),
+      e => { const c = typeof e?.code === 'number' ? e.code : 400; if (c === 400) console.error('webapp', e); res.writeHead(c, { 'content-type': 'application/json' }).end(JSON.stringify({ error: errText(e) })); });
+    return;
+  }
   if (req.method === 'POST' && req.url === '/tg/' + SECRET) {
     if (req.headers['x-telegram-bot-api-secret-token'] !== SECRET) { res.writeHead(403).end(); return; }
     let body = '';
