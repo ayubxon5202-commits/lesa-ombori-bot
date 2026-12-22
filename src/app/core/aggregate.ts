@@ -32,10 +32,31 @@ export function rentalSkipped(r: Rental, asOf: string): { amount: number; days: 
   let days = 0; for (let d = parseDay(r.date), e = parseDay(asOf); d <= e; d++) if (off(d)) days++;
   return { amount: Math.round(full - net), days };
 }
-/** Ta'minotchi olishi uchun dam kunlari */
+/** v1.0.30: ta'minotchilarning haftalik dam kunlari (ilova/bot ro'yxat kelganda o'rnatadi) */
+let SUPWEEK = new Map<string, Set<number>>();
+export function setSupplierWeekOff(list: { id: string; weekOff?: number[] }[]) {
+  SUPWEEK = new Map(list.filter(s => s.weekOff && s.weekOff.length).map(s => [s.id, new Set(s.weekOff)]));
+}
+/** Ta'minotchi olishi uchun dam kunlari: sanalar (yomg'ir, bayram) + haftalik dam kuni */
 export function offForSupplier(supplierId: string): OffFn | undefined {
   const os = DAYOFFS.filter(o => o.suppliers === 'all' || (Array.isArray(o.suppliers) && o.suppliers.includes(supplierId)));
-  return os.length ? (d => os.some(o => inOff(o, d))) : undefined;
+  const w = SUPWEEK.get(supplierId);
+  if (!os.length && !w) return undefined;
+  return d => (w ? w.has(weekdayOf(d)) : false) || os.some(o => inOff(o, d));
+}
+/** Ta'minotchi bo'yicha dam kunlari sababli yozilmagan ijara (ma'lumot uchun) */
+export function supplierSkipped(ins: InRental[], asOf: string): { amount: number; days: number } {
+  if (!ins.length) return { amount: 0, days: 0 };
+  const off = offForSupplier(ins[0].supplierId);
+  if (!off) return { amount: 0, days: 0 };
+  let amount = 0; const days = new Set<number>();
+  for (const r of ins) {
+    if (r.date > asOf) continue;
+    amount += rentalTotal(r.items, r.date, r.returns, asOf, r.includeReturnDay) - rentalTotal(r.items, r.date, r.returns, asOf, r.includeReturnDay, undefined, undefined, off);
+    const end = r.status === 'open' ? asOf : ((r.returns || []).map(x => x.date).sort().pop() || asOf);
+    for (let d = parseDay(r.date), e = parseDay(end); d <= e; d++) if (off(d)) days.add(d);
+  }
+  return { amount: Math.round(amount), days: days.size };
 }
 /** Qator qaysi obyektda (ko'chirilgan bo'lsa — yangi obyekt) */
 export const itemSite = (r: Rental, i: number) => r.items[i]?.siteId || r.siteId;

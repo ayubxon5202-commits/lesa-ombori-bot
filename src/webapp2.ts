@@ -168,5 +168,41 @@ async function borrowSave() {
   } catch (x) { showErr(x.message); b.disabled = false; b.textContent = '✅ Olinganini saqlash'; }
 }
 
-(location.pathname.endsWith('/borrow') ? borrowLoad() : giveLoad()).catch(fail);
+// ================= TA'MINOTCHIGA QAYTARISH (admin, v1.0.29) =================
+const R = { sup: P.get('sup') || '', d: null };
+async function retLoad() { R.d = await api('/api/supret-info', { sup: R.sup }); retRender(); }
+function retRender() {
+  const d = R.d;
+  let h = '<h3>📤 Ta’minotchiga qaytarish</h3><div class="sub">Faqat admin · eng oldin olinganidan boshlab yopiladi</div><div class="lab">Ta’minotchi</div><div class="chips">'
+    + d.suppliers.map(s => '<span data-sup="' + s.id + '" class="' + (s.id === R.sup ? 'on' : '') + '">' + esc(s.name) + '</span>').join('') + '</div>';
+  if (R.sup && !d.items.length) h += '<p class="sub">Undan olingan, qaytmagan narsa yo‘q.</p>';
+  if (R.sup && d.items.length) {
+    h += '<button class="btn sec" id="rall">✓ Hammasi (omborda bo‘shi)</button><div class="lab">Nima qaytarildi?</div>'
+      + d.items.map((p, i) => '<div class="it" id="rrow' + i + '"><div><b>' + esc(p.name) + '</b><small>undan olingan: ' + qt(p.left, p.ss) + ' · omborda bo‘sh: ' + qt(p.free, p.ss) + '</small></div><div class="q">' + qInputs('r', i, p.ss) + '</div></div>').join('')
+      + '<div class="row">Sana: <input type="date" id="rdt" value="' + d.today + '" min="' + d.min + '" max="' + d.today + '"></div>'
+      + '<div class="err" id="err"></div><button class="btn" id="rsave">✅ Qaytarishni saqlash</button>';
+  }
+  $('#app').innerHTML = h;
+  $$('[data-sup]').forEach(x => x.onclick = () => { R.sup = x.dataset.sup; retLoad().catch(fail); });
+  if (!R.sup || !d.items.length) return;
+  $('#rall').onclick = () => d.items.forEach((p, i) => setQ('r', i, p.ss, Math.min(p.left, p.free)));
+  $$('.q input').forEach(x => x.addEventListener('input', retUpd));
+  $('#rsave').onclick = retSave;
+}
+function retUpd() {
+  let ok = true;
+  R.d.items.forEach((p, i) => { const q = qOf('r', i, p.ss); const bad = !Number.isInteger(q) || q < 0 || q > Math.min(p.left, p.free); $$('#rs' + i + ',#rp' + i).forEach(x => x.classList.toggle('bad', bad)); $('#rrow' + i).classList.toggle('over', bad); if (bad) ok = false; });
+  return ok;
+}
+async function retSave() {
+  showErr('');
+  if (!retUpd()) return showErr('Sonlarni tuzating: undan olinganidan yoki omborda bo‘sh turganidan ko‘p');
+  const qty = {}; R.d.items.forEach((p, i) => { const q = qOf('r', i, p.ss); if (q > 0) qty[p.id] = q; });
+  if (!Object.keys(qty).length) return showErr('Hech narsa yozilmadi');
+  const b = $('#rsave'); b.disabled = true; b.textContent = 'Saqlanmoqda…';
+  try { await api('/api/supret-save', { sup: R.sup, date: $('#rdt').value, qty }); if (W) W.close(); else b.textContent = '✅ Yozildi'; }
+  catch (x) { showErr(x.message); b.disabled = false; b.textContent = '✅ Qaytarishni saqlash'; }
+}
+
+(location.pathname.endsWith('/supret') ? retLoad() : location.pathname.endsWith('/borrow') ? borrowLoad() : giveLoad()).catch(fail);
 </script></body></html>`;

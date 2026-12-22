@@ -91,7 +91,9 @@ export interface Deposit {
 // ===== Ijaraga olingan (ta'minotchidan) =====
 /** Botdan yozilgan ish (ilovadagi 🔔 ro'yxati uchun; pul yo'q). Faqat bot yozadi. */
 export interface BotLog { id: string; kind: 'qaytdi' | 'qoshimcha' | 'yangi' | 'olindi' | 'egasiga'; no: number; rentalId: string; title: string; lines: string[]; owners: string[]; by: string; byName: string; at: string }
-export interface Supplier { id: string; name: string; phone: string; note: string; createdAt: string }
+export interface Supplier { id: string; name: string; phone: string; note: string; createdAt: string;
+  /** v1.0.30: haftalik dam kunlari 0=Du ... 6=Ya (shu kunlari ta'minotchiga ijara yozilmaydi) */
+  weekOff?: number[] }
 /** Ta'minotchidan ijaraga olingan mahsulotlar. Hisob mijoz shartnomasi bilan bir xil usulda yuritiladi. */
 export interface InRental {
   id: string; no: number; supplierId: string; supplierName: string; date: string; createdAt: string;
