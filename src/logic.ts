@@ -1,7 +1,8 @@
 // Shartnoma ichidagi narsalarni egalari bo'yicha guruhlash, qaytarishni qatorlarga taqsimlash,
 // berish/qo'shimcha uchun qatorlar tuzish. Firebase'siz — testlanadi.
 import { remainingFor, freeStock, type RentItem } from './app/core/calc';
-import type { Product, Rental, Supplier, StoredReturn } from './app/core/types';
+import type { Product, Rental, Supplier, StoredReturn, InRental } from './app/core/types';
+import { fmtMoney } from './app/core/calc';
 import { qtyText, type Opt } from './parse';
 
 export const ownerOf = (p: Pick<Product, 'source' | 'supplierId'> | undefined): string =>
@@ -52,8 +53,9 @@ const orderOwners = (gs: OGroup[]) => gs.sort((a, b) => (a.owner === 'own' ? -1 
 export const optsOf = (g: OGroup): Opt[] => g.products.map(p => ({ key: p.productId, name: p.name, setSize: p.setSize }));
 
 export function groupText(g: OGroup, icon = true): string {
-  const head = `${icon ? (g.owner === 'own' ? '👤 ' : '🤝 ') : ''}<b>${esc(g.name)}</b>`;
-  return head + '\n' + g.products.map(p => `   ${esc(p.name)} — ${qtyText(p.total, p.setSize)}`).join('\n');
+  // v1.0.24: umumiy ombor — o'zimnikida sarlavha yo'q, oddiy ro'yxat
+  const head = g.owner === 'own' ? '' : `${icon ? '🤝 ' : ''}<b>${esc(g.name)}</b>\n`;
+  return head + g.products.map(p => `   ${esc(p.name)} — ${qtyText(p.total, p.setSize)}`).join('\n');
 }
 export const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
@@ -89,4 +91,45 @@ export function checkFree(g: OGroup, want: Map<string, number>): string | null {
     if (q > p.total) return `${p.name}: omborda bo‘sh ${qtyText(p.total, p.setSize)}, ${qtyText(q, p.setSize)} yozildi`;
   }
   return null;
+}
+
+// ================= Ta'minotchi (v1.0.23) =================
+
+export interface SupHeld { productId: string; name: string; setSize: number; taken: number; back: number; left: number }
+/** Ta'minotchidan olingan, hali egasiga qaytmagan narsalar (ochiq shartnomalar bo'yicha, mahsulot kesimida). */
+export function supplierHeld(supId: string, ins: InRental[], products: Product[]): SupHeld[] {
+  const m = new Map<string, SupHeld>();
+  for (const ir of ins) {
+    if (ir.supplierId !== supId || ir.status !== 'open') continue;
+    const act = (ir.returns || []).filter(x => !x.voided);
+    ir.items.forEach((it, i) => {
+      const left = remainingFor(it, i, act);
+      const p = products.find(x => x.id === it.productId);
+      if (!m.has(it.productId)) m.set(it.productId, { productId: it.productId, name: p?.name || baseName(it.name), setSize: it.setSize || p?.setSize || 1, taken: 0, back: 0, left: 0 });
+      const h = m.get(it.productId)!; h.taken += it.qty; h.left += left; h.back += it.qty - left;
+    });
+  }
+  return [...m.values()].filter(h => h.left > 0);
+}
+
+/** Shu ta'minotchidan oxirgi marta olingan narx (mahsulot bo'yicha). "maxsus" (jami summa) — ko'chirilmaydi. */
+export function lastPrices(supId: string, ins: InRental[], products: Product[]): Map<string, RentItem> {
+  const m = new Map<string, RentItem>();
+  const sorted = ins.filter(x => x.supplierId === supId).sort((a, b) => a.date.localeCompare(b.date) || a.no - b.no);
+  for (const ir of sorted) for (const it of ir.items) {
+    const p = products.find(x => x.id === it.productId);
+    // v1.0.24: olingan narsa o'z omboriga qo'shiladi; eski ta'minotchi mahsuloti faqat o'z egasiniki
+    if (!p || p.archived || (p.source === 'taminotchi' && p.supplierId !== supId) || it.method === 'maxsus') continue;
+    m.set(it.productId, it);
+  }
+  return m;
+}
+const PER: Record<string, string> = { kunlik: 'kuniga', oylik: 'oyiga', muddat: 'kuniga' };
+export function priceText(it: Pick<RentItem, 'price' | 'basis' | 'method' | 'setSize' | 'termDays'>): string {
+  const unit = it.setSize > 1 && it.basis === 'komplekt' ? '1 komplekt' : '1 dona';
+  return `${fmtMoney(it.price)} — ${unit} ${PER[it.method] || ''}${it.method === 'muddat' && it.termDays ? ` (${it.termDays} kun muddat)` : ''}`.trim();
+}
+/** borrowIn uchun qator (narx oldingi shartnomadan). */
+export function borrowLine(prev: RentItem, p: Product, qty: number) {
+  return { productId: p.id, name: p.name, setSize: p.setSize || 1, qty, basis: prev.basis, method: prev.method, price: prev.price, ...(prev.method === 'muddat' && prev.termDays ? { termDays: prev.termDays } : {}) };
 }

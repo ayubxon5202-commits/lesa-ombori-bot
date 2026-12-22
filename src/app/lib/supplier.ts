@@ -1,7 +1,7 @@
 // Ta'minotchidan ijaraga olingan mahsulotlar: olish, egasiga qaytarish, ta'minotchiga to'lov.
 // Olingan miqdor omborning "jami" siga qo'shiladi (mijozlarga odatdagidek beriladi),
 // egasiga qaytarilganda jamidan ayiriladi. Hammasi atomar tranzaksiyada, audit bilan.
-import { collection, doc, runTransaction, writeBatch, DocumentReference } from 'firebase/firestore';
+import { collection, doc, getDocs, query, where, runTransaction, writeBatch, DocumentReference } from 'firebase/firestore';
 import { db } from './firebase';
 import { nowIso } from './util';
 import { DuplicateOp } from './db';
@@ -58,7 +58,8 @@ export async function borrowIn(opId: string, inp: BorrowInput, who: Who): Promis
       const ref = doc(db, 'products', l.productId); const s = await tx.get(ref);
       if (!s.exists()) throw new Error('Mahsulot topilmadi');
       const p = s.data() as Product;
-      if (p.source !== 'taminotchi' || p.supplierId !== inp.supplierId) throw new Error(`${p.name}: bu ta’minotchining mahsuloti emas`);
+      // v1.0.24: olingan narsa O'Z omboridagi mahsulotga qo'shiladi (umumiy ombor). Eski ta'minotchi mahsuloti — faqat o'z egasiniki.
+      if (p.source === 'taminotchi' && p.supplierId !== inp.supplierId) throw new Error(`${p.name}: bu ta’minotchining mahsuloti emas`);
       prods.set(l.productId, { ref, p });
     }
     const no = ((cs.exists() ? cs.data().inRental : 0) || 0) + 1;
@@ -80,7 +81,7 @@ export async function borrowIn(opId: string, inp: BorrowInput, who: Who): Promis
         tx.set(doc(db, 'products', pid), {
           name: pname, unit: l.setSize > 1 ? 'komplekt' : 'dona', setSize: l.setSize, basis: l.setSize > 1 ? l.basis : 'dona',
           price: l.clientPrice ?? l.price, total: l.qty, rented: 0, borrowed: l.qty, archived: false, order: 1000 + no * 10 + k,
-          source: 'taminotchi', supplierId: inp.supplierId, ...(parentId ? { parentId } : {}),
+          ...(parentId ? { parentId } : {}), // v1.0.24: yangi nom ham o'z omboriga (umumiy) qo'shiladi
           lastOp: opId, updatedAt: nowIso(),
         });
       }
@@ -201,5 +202,64 @@ export async function changeInRentalDate(opId: string, id: string, date: string,
     if (firstRet && date > firstRet) throw new Error('Egasiga birinchi qaytarishdan keyin bo‘lolmaydi');
     tx.update(ref, { date, updatedAt: nowIso(), lastOp: opId });
     tx.set(doc(db, 'audit', opId), { action: 'taminotchi.sana', summary: `Olish №${r.no}: sana ${r.date} → ${date}`, by: who.id, byName: who.name, at: nowIso(), data: { id, from: r.date, to: date } });
+  });
+}
+
+/**
+ * v1.0.24: Ta'minotchiga qaytarish — ta'minotchi bo'yicha (alohida olishni tanlamasdan).
+ * Eng oldin olingan ochiq olishdan boshlab yopiladi (FIFO), shuning uchun egasining ijarasi to'g'ri hisoblanadi.
+ * Ombordagi bo'sh miqdordan ko'p qaytarib bo'lmaydi (qolgani mijozlarda).
+ */
+export async function returnToSupplierFifo(opId: string, supplierId: string, lines: { productId: string; qty: number }[], date: string, who: Who) {
+  const ls = lines.filter(l => l.qty > 0);
+  if (!ls.length) throw new Error('Qaytarilayotgan miqdorni kiriting');
+  if (date > todayStr()) throw new Error('Sana kelajakda bo‘lishi mumkin emas');
+  const snap = await getDocs(query(collection(db, 'inRentals'), where('supplierId', '==', supplierId)));
+  const ids = snap.docs.map(x => ({ id: x.id, ...(x.data() as any) }) as InRental).filter(r => r.status === 'open')
+    .sort((a, b) => a.date.localeCompare(b.date) || a.no - b.no).map(r => r.id);
+  if (!ids.length) throw new Error('Bu ta’minotchidan olingan, qaytmagan narsa yo‘q');
+  await runTransaction(db, async tx => {
+    await guard(tx, opId);
+    const rs: { ref: DocumentReference; r: InRental }[] = [];
+    for (const id of ids) { const ref = doc(db, 'inRentals', id); const s = await tx.get(ref); if (s.exists()) rs.push({ ref, r: { id, ...(s.data() as any) } as InRental }); }
+    const prods = new Map<string, { ref: DocumentReference; p: Product }>();
+    for (const l of ls) {
+      const pref = doc(db, 'products', l.productId); const ps = await tx.get(pref);
+      if (!ps.exists()) throw new Error('Mahsulot topilmadi');
+      prods.set(l.productId, { ref: pref, p: ps.data() as Product });
+    }
+    const at = nowIso(); const touched = new Map<string, { ref: DocumentReference; r: InRental; raw: StoredReturn[]; add: StoredReturn[]; no: number }>();
+    const parts: string[] = [];
+    for (const l of ls) {
+      const e = prods.get(l.productId)!;
+      const free = e.p.total - e.p.rented;
+      if (l.qty > free) throw new Error(`${e.p.name}: omborda bo‘sh ${free} dona bor, ${l.qty} qaytarib bo‘lmaydi (qolgani mijozlarda)`);
+      let need = l.qty;
+      for (const { ref, r } of rs) {
+        if (need <= 0) break;
+        if (date < r.date) continue;
+        const t = touched.get(r.id) || { ref, r, raw: r.returns || [], add: [], no: Math.max(0, ...(r.returns || []).map(x => x.no)) + 1 };
+        const active = [...t.raw.filter(x => !x.voided), ...t.add];
+        r.items.forEach((it, i) => {
+          if (need <= 0 || it.productId !== l.productId) return;
+          const left = remainingFor(it, i, active); if (left <= 0) return;
+          const q = Math.min(left, need); need -= q;
+          const ne: StoredReturn = { idx: i, qty: q, date, at, no: t.no, opId, by: who.id, byName: who.name };
+          t.add.push(ne); active.push(ne);
+        });
+        if (t.add.length) touched.set(r.id, t);
+      }
+      if (need > 0) throw new Error(`${e.p.name}: bu ta’minotchidan ${l.qty - need} dona olingan (shu sanagacha) — ${l.qty} qaytarib bo‘lmaydi`);
+      e.p = { ...e.p, total: e.p.total - l.qty, borrowed: Math.max(0, (e.p.borrowed || 0) - l.qty) };
+      tx.set(doc(collection(db, 'moves')), move(l.productId, e.p.name, 'egasiga', -l.qty, e.p.total, e.p.rented, `${rs[0].r.supplierName}ga qaytarildi`, who));
+      parts.push(`${e.p.name} ${l.qty}`);
+    }
+    for (const [, e] of prods) tx.update(e.ref, { total: e.p.total, borrowed: e.p.borrowed, lastOp: opId, updatedAt: at });
+    for (const [, t] of touched) {
+      const all = [...t.raw, ...t.add]; const act = all.filter(x => !x.voided);
+      const open = t.r.items.some((it, i) => remainingFor(it, i, act) > 0);
+      tx.update(t.ref, { returns: all, status: open ? 'open' : 'closed', lastOp: opId, updatedAt: at });
+    }
+    audit(tx, opId, who, 'taminotchi.qaytarildi', `${rs[0].r.supplierName}ga: ${parts.join(', ')} (${date})`, { supplierId });
   });
 }
