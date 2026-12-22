@@ -1,6 +1,7 @@
 // Ta'minotchidan ijaraga olingan mahsulotlar: olish, egasiga qaytarish, ta'minotchiga to'lov.
 // Olingan miqdor omborning "jami" siga qo'shiladi (mijozlarga odatdagidek beriladi),
 // egasiga qaytarilganda jamidan ayiriladi. Hammasi atomar tranzaksiyada, audit bilan.
+import { noDemo } from './demo';
 import { collection, doc, getDocs, query, where, runTransaction, writeBatch, DocumentReference } from 'firebase/firestore';
 import { db } from './firebase';
 import { nowIso } from './util';
@@ -19,6 +20,7 @@ function move(productId: string, name: string, type: string, qty: number, totalA
 }
 
 export async function saveSupplier(opId: string, id: string | null, s: Omit<Supplier, 'id' | 'createdAt'>, who: Who) {
+  noDemo();
   if (!s.name.trim()) throw new Error('Ta’minotchi nomini kiriting');
   const b = writeBatch(db);
   const ref = id ? doc(db, 'suppliers', id) : doc(collection(db, 'suppliers'));
@@ -39,6 +41,7 @@ export interface BorrowLine {
 }
 export interface BorrowInput { supplierId: string; supplierName: string; date: string; lines: BorrowLine[]; note: string; includeReturnDay: boolean }
 export async function borrowIn(opId: string, inp: BorrowInput, who: Who): Promise<InRental> {
+  noDemo();
   if (!inp.supplierId) throw new Error('Ta’minotchini tanlang');
   if (!inp.lines.length) throw new Error('Kamida bitta narsa qo‘shing');
   if (inp.date > todayStr()) throw new Error('Sana kelajakda bo‘lishi mumkin emas');
@@ -101,6 +104,7 @@ export async function borrowIn(opId: string, inp: BorrowInput, who: Who): Promis
 }
 
 export async function returnToSupplier(opId: string, id: string, lines: { idx: number; qty: number }[], date: string, who: Who) {
+  noDemo();
   const ls = lines.filter(l => l.qty > 0);
   if (!ls.length) throw new Error('Qaytarilayotgan miqdorni kiriting');
   if (date > todayStr()) throw new Error('Sana kelajakda bo‘lishi mumkin emas');
@@ -143,6 +147,7 @@ export async function returnToSupplier(opId: string, id: string, lines: { idx: n
 }
 
 export async function addSupplierPayment(opId: string, p: { supplierId: string; amount: number; method: 'naqd' | 'bank' | 'chegirma'; date: string; note: string }, who: Who) {
+  noDemo();
   if (!p.supplierId) throw new Error('Ta’minotchini tanlang');
   if (!(p.amount > 0) || !Number.isFinite(p.amount)) throw new Error('Summani to‘g‘ri kiriting');
   if (p.date > todayStr()) throw new Error('Sana kelajakda bo‘lishi mumkin emas');
@@ -153,6 +158,7 @@ export async function addSupplierPayment(opId: string, p: { supplierId: string; 
   });
 }
 export async function voidSupplierPayment(opId: string, id: string, reason: string, who: Who) {
+  noDemo();
   if (!reason.trim()) throw new Error('Sababni yozing');
   await runTransaction(db, async tx => {
     await guard(tx, opId);
@@ -165,6 +171,7 @@ export async function voidSupplierPayment(opId: string, id: string, reason: stri
 
 /** Egasiga qaytarishni bekor qilish (admin): mahsulot yana "olingan" hisoblanadi, egasining puli qayta yuradi */
 export async function voidSupplierReturn(opId: string, id: string, retNo: number, reason: string, who: Who) {
+  noDemo();
   if (!reason.trim()) throw new Error('Sababni yozing');
   await runTransaction(db, async tx => {
     await guard(tx, opId);
@@ -191,6 +198,7 @@ export async function voidSupplierReturn(opId: string, id: string, retNo: number
 
 /** Ta'minotchidan olingan sanani tuzatish (admin) */
 export async function changeInRentalDate(opId: string, id: string, date: string, who: Who) {
+  noDemo();
   if (!date) throw new Error('Sanani tanlang');
   if (date > todayStr()) throw new Error('Kelajak sanani qo‘yib bo‘lmaydi');
   await runTransaction(db, async tx => {
@@ -211,6 +219,7 @@ export async function changeInRentalDate(opId: string, id: string, date: string,
  * Ombordagi bo'sh miqdordan ko'p qaytarib bo'lmaydi (qolgani mijozlarda).
  */
 export async function returnToSupplierFifo(opId: string, supplierId: string, lines: { productId: string; qty: number }[], date: string, who: Who) {
+  noDemo();
   const ls = lines.filter(l => l.qty > 0);
   if (!ls.length) throw new Error('Qaytarilayotgan miqdorni kiriting');
   if (date > todayStr()) throw new Error('Sana kelajakda bo‘lishi mumkin emas');
@@ -269,6 +278,7 @@ export async function returnToSupplierFifo(opId: string, supplierId: string, lin
  * bo'lsa — shu sanadan yangi narx (mijoz shartnomasidagidek, narx davrlari bilan). Miqdor o'zgarmaydi.
  */
 export async function changeInRentalPrices(opId: string, id: string, prices: Record<number, number>, who: Who, fromDate?: string) {
+  noDemo();
   if (fromDate && fromDate > todayStr()) throw new Error('Kelajak sanani qo‘yib bo‘lmaydi');
   await runTransaction(db, async tx => {
     await guard(tx, opId);

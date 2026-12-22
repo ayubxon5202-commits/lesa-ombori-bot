@@ -204,11 +204,14 @@ async function chooseClient(chat: number, clientId: string) {
 async function showSuppliers(chat: number) {
   const [sups, ins, products] = await Promise.all([all<Supplier>('suppliers'), all<InRental>('inRentals'), all<Product>('products')]);
   if (!sups.length) return send(chat, 'Ta’minotchi yo‘q. Ilovada qo‘shing.');
+  const admin = (await linkOf(chat))?.role === 'admin';
   sess.set(chat, { k: 'idle' });
   const kb: Btn[][] = sups.sort((a, b) => a.name.localeCompare(b.name)).slice(0, 30).map(x => {
     const n = supplierHeld(x.id, ins, products).length;
     return [{ text: `🤝 ${x.name}${n ? ` · ${n} xil narsa` : ''}`.slice(0, 60), callback_data: 'T:' + x.id }];
   });
+  // v1.0.29: ro'yxatning o'zidan ham «Ta'minotchidan olish» oynasi (admin)
+  if (admin && PUBLIC) kb.unshift([{ text: '📥 Ta’minotchidan olish (oyna)', web_app: { url: `${PUBLIC}/app/borrow` } }]);
   return send(chat, '🤝 <b>Ta’minotchilar</b> — tanlang:', kb);
 }
 async function showSupplier(chat: number, st: Staff, supId: string) {

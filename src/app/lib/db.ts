@@ -1,6 +1,8 @@
 // Firestore operatsiyalari. Ombor, ijara, qaytarish va to'lovlar ATOMAR tranzaksiyada bajariladi.
 // Har bir operatsiyaning opId si bor: shu id bilan audit/{opId} yaratiladi. Takroriy bosish yoki
 // internet uzilib qayta yuborishda ikkinchi marta bajarilmaydi.
+import { noDemo, DEMO } from './demo';
+import { demoRows, demoDoc } from './demoData';
 import {
   collection, doc, onSnapshot, runTransaction, writeBatch, query, orderBy, limit, setDoc,
   DocumentReference, Transaction,
@@ -33,16 +35,19 @@ const clean = <T,>(o: T): T => JSON.parse(JSON.stringify(o)); // undefined maydo
 
 // ===================== Obunalar (real vaqt sinxronlash) =====================
 export function sub<T>(path: string, cb: (rows: T[]) => void, onErr: (e: any) => void, order?: string, lim?: number) {
+  if (DEMO) { const t = setTimeout(() => cb(demoRows(path) as T[]), 0); return () => clearTimeout(t); } // 🎬 namuna: bazadan o'qilmaydi
   const base = collection(db, path);
   const q = order ? (lim ? query(base, orderBy(order, 'desc'), limit(lim)) : query(base, orderBy(order, 'desc'))) : base;
   return onSnapshot(q, s => cb(s.docs.map(d => ({ id: d.id, ...(d.data() as any) }))), onErr);
 }
 export function subDoc<T>(path: string, id: string, cb: (d: T | null) => void, onErr: (e: any) => void) {
+  if (DEMO) { const t = setTimeout(() => cb(demoDoc(path, id) as T | null), 0); return () => clearTimeout(t); }
   return onSnapshot(doc(db, path, id), s => cb(s.exists() ? (s.data() as T) : null), onErr);
 }
 
 // ===================== Boshlang'ich katalog =====================
 export async function seedIfNeeded(who: Who, force = false) {
+  noDemo();
   await runTransaction(db, async tx => {
     const sref = doc(db, 'meta', 'settings');
     const s = await tx.get(sref);
@@ -65,6 +70,7 @@ export async function seedIfNeeded(who: Who, force = false) {
 // ===================== Mahsulotlar (admin) =====================
 export interface ProductInput { name: string; unit: string; setSize: number; price: number; basis: 'komplekt' | 'dona'; total: number; parentId?: string }
 export async function createProduct(opId: string, p: ProductInput, order: number, who: Who) {
+  noDemo();
   checkTotalChange(p.total, 0); assertPosInt(p.setSize, 'Komplekt hajmi');
   await runTransaction(db, async tx => {
     await guardOp(tx, opId);
@@ -75,6 +81,7 @@ export async function createProduct(opId: string, p: ProductInput, order: number
   });
 }
 export async function updateProduct(opId: string, id: string, patch: Partial<Pick<Product, 'name' | 'unit' | 'setSize' | 'price' | 'basis' | 'archived' | 'parentId'>>, who: Who) {
+  noDemo();
   await runTransaction(db, async tx => {
     await guardOp(tx, opId);
     const ref = doc(db, 'products', id);
@@ -90,6 +97,7 @@ export async function updateProduct(opId: string, id: string, patch: Partial<Pic
 }
 /** Omborga kirim (+) yoki tuzatish (jami miqdorni yangi qiymatga o'rnatish) */
 export async function changeStock(opId: string, id: string, mode: 'kirim' | 'tuzatish', value: number, note: string, who: Who) {
+  noDemo();
   await runTransaction(db, async tx => {
     await guardOp(tx, opId);
     const ref = doc(db, 'products', id);
@@ -115,6 +123,7 @@ export interface IssueInput {
   deposit?: { input: DepositInput; imgIds: string[]; clientName: string };
 }
 export async function issueRental(opId: string, inp: IssueInput, who: Who): Promise<Rental> {
+  noDemo();
   if (!inp.clientId) throw new Error('Mijozni tanlang');
   if (!inp.siteId) throw new Error('Obyektni tanlang');
   if (!inp.items.length) throw new Error('Kamida bitta mahsulot qo‘shing');
@@ -175,6 +184,7 @@ export async function issueRental(opId: string, inp: IssueInput, who: Who): Prom
 // ===================== Qo'shimcha berish (mavjud shartnomaga) =====================
 /** Shartnomaga yangi qatorlar qo'shadi: har biri o'z sanasidan hisoblanadi (kashak — pulsiz). Eski qatorlar o'zgarmaydi. */
 export async function addToRental(opId: string, rentalId: string, items: RentItem[], date: string, who: Who): Promise<Rental> {
+  noDemo();
   if (!items.length) throw new Error('Kamida bitta mahsulot sonini yozing');
   if (date > todayStr()) throw new Error('Sana kelajakda bo‘lishi mumkin emas');
   items.forEach(i => { assertPosInt(i.qty, i.name + ' miqdori'); if (!(i.price >= 0)) throw new Error(i.name + ': narx noto‘g‘ri'); });
@@ -212,6 +222,7 @@ export async function addToRental(opId: string, rentalId: string, items: RentIte
 // ===================== Boshqa obyektga ko'chirish (shu shartnoma ichida) =====================
 /** Mahsulot mijozda qoladi: eski qator shu kuni yopiladi, yangi obyektda yangi qator ochiladi (ombor o'zgarmaydi). */
 export async function transferItems(opId: string, rentalId: string, lines: ReturnLine[], toSiteId: string, date: string, who: Who) {
+  noDemo();
   const ls = lines.filter(l => l.qty > 0);
   if (!ls.length) throw new Error('Ko‘chiriladigan miqdorni kiriting');
   if (!toSiteId) throw new Error('Yangi obyektni tanlang');
@@ -249,6 +260,7 @@ export async function transferItems(opId: string, rentalId: string, lines: Retur
 
 // ===================== Qaytarishni bekor qilish (admin) =====================
 export async function voidReturn(opId: string, rentalId: string, retNo: number, reason: string, who: Who) {
+  noDemo();
   if (!reason.trim()) throw new Error('Sababni yozing');
   await runTransaction(db, async tx => {
     await guardOp(tx, opId);
@@ -280,6 +292,7 @@ export async function voidReturn(opId: string, rentalId: string, retNo: number, 
 // ===================== Qaytarish =====================
 export interface ReturnLine { idx: number; qty: number }
 export async function returnItems(opId: string, rentalId: string, lines: ReturnLine[], date: string, who: Who) {
+  noDemo();
   const ls = lines.filter(l => l.qty > 0);
   if (!ls.length) throw new Error('Qaytarilayotgan miqdorni kiriting');
   if (date > todayStr()) throw new Error('Qaytarish sanasi kelajakda bo‘lishi mumkin emas');
@@ -337,6 +350,7 @@ export async function returnItems(opId: string, rentalId: string, lines: ReturnL
 
 // ===================== To'lovlar =====================
 export async function addPayment(opId: string, p: { clientId: string; siteId: string; amount: number; method: 'naqd' | 'bank' | 'chegirma'; date: string; note: string }, who: Who) {
+  noDemo();
   if (!p.clientId) throw new Error('Mijozni tanlang');
   if (!(p.amount > 0) || !Number.isFinite(p.amount)) throw new Error('Summani to‘g‘ri kiriting');
   if (p.date > todayStr()) throw new Error('Sana kelajakda bo‘lishi mumkin emas');
@@ -347,6 +361,7 @@ export async function addPayment(opId: string, p: { clientId: string; siteId: st
   });
 }
 export async function voidPayment(opId: string, pay: Payment, reason: string, who: Who) {
+  noDemo();
   if (!reason.trim()) throw new Error('Sababni yozing');
   await runTransaction(db, async tx => {
     await guardOp(tx, opId);
@@ -360,6 +375,7 @@ export async function voidPayment(opId: string, pay: Payment, reason: string, wh
 // ===================== Mijozni yakunlash =====================
 /** Hamma mahsulot qaytgach: (ixtiyoriy) qolgan qarz to'lovi qabul qilinadi va mijoz "yakunlangan" bo'ladi. */
 export async function closeClient(opId: string, clientId: string, pay: { amount: number; method: 'naqd' | 'bank'; siteId?: string } | null, who: Who) {
+  noDemo();
   if (pay && !(pay.amount > 0 && Number.isFinite(pay.amount))) throw new Error('Summani to‘g‘ri kiriting');
   await runTransaction(db, async tx => {
     await guardOp(tx, opId);
@@ -374,6 +390,7 @@ export async function closeClient(opId: string, clientId: string, pay: { amount:
   });
 }
 export async function reopenClient(opId: string, clientId: string, who: Who) {
+  noDemo();
   await runTransaction(db, async tx => {
     await guardOp(tx, opId);
     tx.set(doc(db, 'clients', clientId), { status: 'faol', updatedAt: nowIso() }, { merge: true });
@@ -383,6 +400,7 @@ export async function reopenClient(opId: string, clientId: string, who: Who) {
 
 // ===================== Mijozlar va obyektlar =====================
 export async function saveClient(opId: string, id: string | null, c: Omit<Client, 'id' | 'createdAt'>, who: Who) {
+  noDemo();
   if (!c.name.trim()) throw new Error('Mijoz nomini kiriting');
   const b = writeBatch(db);
   const ref = id ? doc(db, 'clients', id) : doc(collection(db, 'clients'));
@@ -392,6 +410,7 @@ export async function saveClient(opId: string, id: string | null, c: Omit<Client
   return ref.id;
 }
 export async function saveSite(opId: string, id: string | null, s: Omit<Site, 'id' | 'createdAt'>, who: Who) {
+  noDemo();
   if (!s.name.trim()) throw new Error('Obyekt nomini kiriting');
   const b = writeBatch(db);
   const ref = id ? doc(db, 'sites', id) : doc(collection(db, 'sites'));
@@ -403,6 +422,7 @@ export async function saveSite(opId: string, id: string | null, s: Omit<Site, 'i
 
 // ===================== Sozlamalar =====================
 export async function saveSettings(opId: string, s: Settings, who: Who) {
+  noDemo();
   const b = writeBatch(db);
   b.set(doc(db, 'meta', 'settings'), s, { merge: true });
   b.set(doc(db, 'audit', opId), { action: 'sozlama', summary: 'Sozlamalar o‘zgartirildi', by: who.id, byName: who.name, at: nowIso(),
@@ -413,6 +433,7 @@ export { setDoc };
 
 /** Berilgan sanani tuzatish (admin). Qaytarishlar va qo'shimchalardan keyin bo'lishi mumkin emas. */
 export async function changeRentalDate(opId: string, rentalId: string, date: string, who: Who) {
+  noDemo();
   if (!date) throw new Error('Sanani tanlang');
   if (date > todayStr()) throw new Error('Kelajak sanani qo‘yib bo‘lmaydi');
   await runTransaction(db, async tx => {
@@ -431,6 +452,7 @@ export async function changeRentalDate(opId: string, rentalId: string, date: str
 
 /** Haftalik dam kunlarini o'zgartirish (admin) */
 export async function changeWeekOff(opId: string, rentalId: string, weekOff: number[], who: Who) {
+  noDemo();
   await runTransaction(db, async tx => {
     await guardOp(tx, opId);
     const rref = doc(db, 'rentals', rentalId); const rs = await tx.get(rref);
@@ -450,6 +472,7 @@ export async function changeWeekOff(opId: string, rentalId: string, weekOff: num
  * Aks holda qator shu kundan bo'linadi: eskisi bir kun oldin yopiladi, qolgan miqdor yangi narx bilan davom etadi.
  */
 export async function changeRentalPrices(opId: string, rentalId: string, prices: Record<number, number>, who: Who, fromDate?: string) {
+  noDemo();
   if (fromDate && fromDate > todayStr()) throw new Error('Kelajak sanani qo‘yib bo‘lmaydi');
   await runTransaction(db, async tx => {
     await guardOp(tx, opId);
@@ -478,6 +501,7 @@ export async function changeRentalPrices(opId: string, rentalId: string, prices:
 
 /** Xato kiritilgan shartnomani bekor qilish (admin): mijozdagi hamma narsa omborga qaytadi, ijara hisoblanmaydi, tarixda qoladi */
 export async function voidRental(opId: string, rentalId: string, reason: string, who: Who) {
+  noDemo();
   if (!reason.trim()) throw new Error('Sababni yozing');
   await runTransaction(db, async tx => {
     await guardOp(tx, opId);

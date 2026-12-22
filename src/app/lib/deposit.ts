@@ -1,6 +1,7 @@
 // Garov hujjatlari (pasport, prava...) va ularning rasmlari.
 // Rasmlar siqilib (JPEG) Firestore'ning alohida 'depositImgs' kolleksiyasida saqlanadi:
 // Firebase Storage (pullik Blaze tarif) kerak emas. Ularni faqat admin va omborchi ko'radi.
+import { noDemo } from './demo';
 import { collection, doc, getDoc, runTransaction, setDoc } from 'firebase/firestore';
 import { db } from './firebase';
 import { newOpId, nowIso } from './util';
@@ -12,6 +13,7 @@ export interface DepositInput { type: DepositType; number: string; holder: strin
 
 /** Kamera/galereya rasmini kichraytirib JPEG (data URL) qiladi: ~150–350 KB. */
 export async function compressImage(file: File, maxSide = 1600, maxChars = 600_000): Promise<string> {
+  noDemo();
   const src = await new Promise<string>((res, rej) => {
     const r = new FileReader(); r.onload = () => res(String(r.result)); r.onerror = () => rej(new Error('Rasmni o‘qib bo‘lmadi')); r.readAsDataURL(file);
   });
@@ -40,6 +42,7 @@ function withTimeout<T>(p: Promise<T>, ms: number, msg: string): Promise<T> {
 
 /** Rasmlarni bazaga yuklaydi va ularning id larini qaytaradi. */
 export async function uploadDepositImages(images: string[], who: Who): Promise<string[]> {
+  noDemo();
   const ids: string[] = [];
   for (const data of images) {
     const id = newOpId();
@@ -52,6 +55,7 @@ export async function uploadDepositImages(images: string[], who: Who): Promise<s
 
 const imgCache = new Map<string, string>();
 export async function loadDepositImage(id: string): Promise<string> {
+  noDemo();
   if (imgCache.has(id)) return imgCache.get(id)!;
   const s = await getDoc(doc(db, 'depositImgs', id));
   const v = s.exists() ? String(s.data().data || '') : '';
@@ -69,6 +73,7 @@ export function depositDoc(inp: DepositInput, imgIds: string[], client: { id: st
 
 /** Shartnomasiz alohida hujjat qo'shish (mijoz sahifasidan). */
 export async function addDeposit(opId: string, inp: DepositInput, images: string[], client: { id: string; name: string }, who: Who) {
+  noDemo();
   if (!images.length && !inp.number.trim()) throw new Error('Hujjat raqamini yozing yoki rasmini oling');
   const imgIds = await uploadDepositImages(images, who);
   await runTransaction(db, async tx => {
@@ -81,6 +86,7 @@ export async function addDeposit(opId: string, inp: DepositInput, images: string
 
 /** Hujjat egasiga qaytarildi. Tarix saqlanadi (o'chirilmaydi). */
 export async function returnDeposit(opId: string, dep: Deposit, who: Who) {
+  noDemo();
   await runTransaction(db, async tx => {
     const a = await tx.get(doc(db, 'audit', opId)); if (a.exists()) throw new DuplicateOp();
     const ref = doc(db, 'deposits', dep.id); const s = await tx.get(ref);
